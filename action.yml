@@ -1,0 +1,196 @@
+name: Deploy artifacts via S3-compatible storage and SSH
+description: >-
+  Package the contents of ./deploy-artifacts, upload them with rclone to
+  S3-compatible object storage, download and extract them on a target host over
+  SSH, then run a deploy script or inline command on that host.
+author: Platform Team
+branding:
+  icon: upload-cloud
+  color: blue
+
+inputs:
+  artifacts-dir:
+    description: >-
+      Directory whose contents are packaged (relative to GITHUB_WORKSPACE, or an
+      absolute path). Only the contents are archived, hidden files included.
+    required: false
+    default: "./deploy-artifacts"
+  compression-level:
+    description: zstd compression level, 1-19 (default 3, zstd's balanced default).
+    required: false
+    default: "3"
+
+  s3-endpoint:
+    description: >-
+      S3-compatible endpoint for example
+      https://oss-cn-hangzhou.aliyuncs.com or http://127.0.0.1:9000. The scheme
+      may be omitted, in which case rclone uses https.
+    required: true
+  s3-bucket:
+    description: Bucket name. The bucket must already exist.
+    required: true
+  s3-access-key-id:
+    description: S3 access key id. Pass it from secrets in the caller workflow.
+    required: true
+  s3-secret-access-key:
+    description: S3 secret access key. Pass it from secrets in the caller workflow.
+    required: true
+  s3-region:
+    description: >-
+      Region used for request signing. Defaults to us-east-1; set the matching
+      value for Alibaba OSS (for example oss-cn-hangzhou), R2, etc.
+    required: false
+    default: "us-east-1"
+  s3-provider:
+    description: >-
+      rclone S3 provider name: Other, Alibaba, Minio, AWS, Cloudflare, ...
+      The provider may adjust force_path_style automatically.
+    required: false
+    default: "Other"
+  s3-force-path-style:
+    description: >-
+      "true" or "false" to set rclone force_path_style. Leave empty to let
+      rclone/provider defaults apply.
+    required: false
+    default: ""
+  s3-key-prefix:
+    description: >-
+      Prefix for the object key. The repository name is appended automatically:
+      <prefix>/<owner/repo>/<uuid>.tar.zst. Empty means no prefix.
+    required: false
+    default: "deploy-artifacts"
+  rclone-extra-config:
+    description: >-
+      Extra key=value lines appended to the generated [deployoss] rclone S3
+      config section, for example "no_check_bucket = true".
+    required: false
+    default: ""
+  rclone-version:
+    description: >-
+      rclone release to install on the runner when rclone is not already
+      available. Must be a version tag such as v1.76.0.
+    required: false
+    default: "v1.76.0"
+
+  ssh-host:
+    description: Target server hostname or IP address.
+    required: true
+  ssh-port:
+    description: Target server SSH port.
+    required: false
+    default: "22"
+  ssh-user:
+    description: SSH user used for deployment.
+    required: true
+  ssh-private-key:
+    description: >-
+      SSH private key contents (PEM/OpenSSH). Pass it from secrets in the caller
+      workflow. An optional passphrase is supported via ssh-key-passphrase.
+    required: true
+  ssh-key-passphrase:
+    description: Passphrase for ssh-private-key, if the key is encrypted.
+    required: false
+    default: ""
+  ssh-known-hosts:
+    description: >-
+      Contents of a known_hosts file for the target host. Strongly recommended
+      in production. When empty, StrictHostKeyChecking=accept-new is used and a
+      warning is emitted.
+    required: false
+    default: ""
+  remote-deploy-root:
+    description: >-
+      Base directory on the target host. Supports ~, ~/path, an absolute path,
+      or a path relative to $HOME. Defaults to ~/deploy-artifacts.
+    required: false
+    default: "~/deploy-artifacts"
+  keep-remote-archive:
+    description: >-
+      "true" keeps <uuid>.tar.zst on the target host after extraction; "false"
+      deletes it after a successful extraction.
+    required: false
+    default: "false"
+
+  deploy-script:
+    description: >-
+      Path to a script in the caller repository (relative to GITHUB_WORKSPACE).
+      The script is streamed over SSH and executed with bash. Exactly one of
+      deploy-script and deploy-command must be provided.
+    required: false
+    default: ""
+  deploy-command:
+    description: >-
+      Inline bash script executed over SSH. Exactly one of deploy-script and
+      deploy-command must be provided.
+    required: false
+    default: ""
+
+outputs:
+  uuid:
+    description: Deployment id, also used as the remote directory name.
+    value: ${{ steps.prepare.outputs.uuid }}
+  object-key:
+    description: Object key of the uploaded archive.
+    value: ${{ steps.prepare.outputs.object-key }}
+  artifact-sha256:
+    description: SHA256 of the uploaded archive.
+    value: ${{ steps.package.outputs.artifact-sha256 }}
+  deploy-dir:
+    description: Absolute path of the extracted deployment directory on the target host.
+    value: ${{ steps.preflight.outputs.deploy-dir }}
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare deployment
+      id: prepare
+      shell: bash
+      env:
+        DEPLOY_ACTION_ARTIFACTS_DIR: ${{ inputs.artifacts-dir }}
+        DEPLOY_ACTION_COMPRESSION_LEVEL: ${{ inputs.compression-level }}
+        DEPLOY_ACTION_S3_ENDPOINT: ${{ inputs.s3-endpoint }}
+        DEPLOY_ACTION_S3_BUCKET: ${{ inputs.s3-bucket }}
+        DEPLOY_ACTION_S3_ACCESS_KEY_ID: ${{ inputs.s3-access-key-id }}
+        DEPLOY_ACTION_S3_SECRET_ACCESS_KEY: ${{ inputs.s3-secret-access-key }}
+        DEPLOY_ACTION_S3_REGION: ${{ inputs.s3-region }}
+        DEPLOY_ACTION_S3_PROVIDER: ${{ inputs.s3-provider }}
+        DEPLOY_ACTION_S3_FORCE_PATH_STYLE: ${{ inputs.s3-force-path-style }}
+        DEPLOY_ACTION_S3_KEY_PREFIX: ${{ inputs.s3-key-prefix }}
+        DEPLOY_ACTION_RCLONE_EXTRA_CONFIG: ${{ inputs.rclone-extra-config }}
+        DEPLOY_ACTION_RCLONE_VERSION: ${{ inputs.rclone-version }}
+        DEPLOY_ACTION_SSH_HOST: ${{ inputs.ssh-host }}
+        DEPLOY_ACTION_SSH_PORT: ${{ inputs.ssh-port }}
+        DEPLOY_ACTION_SSH_USER: ${{ inputs.ssh-user }}
+        DEPLOY_ACTION_SSH_PRIVATE_KEY: ${{ inputs.ssh-private-key }}
+        DEPLOY_ACTION_SSH_KEY_PASSPHRASE: ${{ inputs.ssh-key-passphrase }}
+        DEPLOY_ACTION_SSH_KNOWN_HOSTS: ${{ inputs.ssh-known-hosts }}
+        DEPLOY_ACTION_REMOTE_DEPLOY_ROOT: ${{ inputs.remote-deploy-root }}
+        DEPLOY_ACTION_KEEP_REMOTE_ARCHIVE: ${{ inputs.keep-remote-archive }}
+        DEPLOY_ACTION_DEPLOY_SCRIPT: ${{ inputs.deploy-script }}
+        DEPLOY_ACTION_DEPLOY_COMMAND: ${{ inputs.deploy-command }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/setup.sh"
+
+    - name: Check target host
+      id: preflight
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/scripts/preflight.sh"
+
+    - name: Package and upload artifacts
+      id: package
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/scripts/package-upload.sh"
+
+    - name: Download and extract on target host
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/scripts/remote-fetch.sh"
+
+    - name: Execute deploy script or command
+      shell: bash
+      env:
+        DEPLOY_ACTION_DEPLOY_COMMAND: ${{ inputs.deploy-command }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/run-deploy.sh"
+
+    - name: Clean up temporary credentials
+      if: ${{ always() }}
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/scripts/cleanup.sh"

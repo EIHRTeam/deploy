@@ -1,0 +1,5 @@
+.DS_Store
+.claude/settings.local.json
+/deploy-artifacts/
+*.tar.zst
+*.tar.zst.partial

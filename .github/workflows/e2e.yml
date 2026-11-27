@@ -1,0 +1,199 @@
+name: e2e
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: Check shell syntax
+        run: bash -n scripts/*.sh test/*.sh test/sshd/*.sh
+
+      - name: ShellCheck
+        run: shellcheck -x scripts/*.sh test/*.sh test/sshd/*.sh
+
+  e2e:
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Generate SSH key
+        id: ssh_key
+        run: |
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/e2e_key" "$RUNNER_TEMP/e2e_key.pub"
+          ssh-keygen -q -t ed25519 -N '' -C deploy-e2e -f "$RUNNER_TEMP/e2e_key"
+          chmod 600 "$RUNNER_TEMP/e2e_key"
+          {
+            echo 'private_key<<E2E_SSH_KEY_EOF'
+            cat "$RUNNER_TEMP/e2e_key"
+            echo 'E2E_SSH_KEY_EOF'
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Start S3Mock
+        run: |
+          set -euo pipefail
+          docker run -d --name s3mock --network host \
+            -e COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS=deploy-e2e \
+            adobe/s3mock:5.2.3
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -sS --max-time 2 -o /dev/null http://127.0.0.1:9090/ 2>/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo 'S3Mock did not become ready' >&2
+            docker logs s3mock || true
+            exit 1
+          fi
+
+      - name: Build and start sshd
+        run: |
+          set -euo pipefail
+          docker build -t deploy-e2e-sshd test/sshd
+          docker run -d --name sshd --network host \
+            -e AUTHORIZED_KEYS="$(cat "$RUNNER_TEMP/e2e_key.pub")" \
+            deploy-e2e-sshd
+          ready=0
+          for _ in $(seq 1 30); do
+            if ssh -T -F /dev/null -i "$RUNNER_TEMP/e2e_key" -p 2222 \
+              -o BatchMode=yes \
+              -o IdentitiesOnly=yes \
+              -o ConnectTimeout=2 \
+              -o StrictHostKeyChecking=no \
+              -o UserKnownHostsFile=/dev/null \
+              -o LogLevel=ERROR \
+              deployer@127.0.0.1 true; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo 'sshd did not become ready' >&2
+            docker logs sshd || true
+            exit 1
+          fi
+
+      - name: Prepare artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p deploy-artifacts/assets
+          printf '<html>hello-deploy</html>\n' >deploy-artifacts/index.html
+          printf 'hidden-file\n' >deploy-artifacts/.hidden
+          printf 'console.log("e2e");\n' >deploy-artifacts/assets/app.js
+
+      - name: Deploy with repository script
+        id: deploy_repo
+        uses: ./
+        with:
+          artifacts-dir: ./deploy-artifacts
+          compression-level: "3"
+          s3-endpoint: http://127.0.0.1:9090
+          s3-bucket: deploy-e2e
+          s3-access-key-id: e2e-access-key-id
+          s3-secret-access-key: e2e-secret-access-key-0123456789
+          s3-region: us-east-1
+          s3-provider: Other
+          s3-force-path-style: "true"
+          ssh-host: 127.0.0.1
+          ssh-port: "2222"
+          ssh-user: deployer
+          ssh-private-key: ${{ steps.ssh_key.outputs.private_key }}
+          deploy-script: test/deploy-script.sh
+
+      - name: Verify repository-script deploy
+        env:
+          DEPLOY_DIR: ${{ steps.deploy_repo.outputs.deploy-dir }}
+          DEPLOY_UUID: ${{ steps.deploy_repo.outputs.uuid }}
+          OBJECT_KEY: ${{ steps.deploy_repo.outputs.object-key }}
+          ARTIFACT_SHA256: ${{ steps.deploy_repo.outputs.artifact-sha256 }}
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_DIR"
+          test -n "$DEPLOY_UUID"
+          test -n "$ARTIFACT_SHA256"
+          [[ "$DEPLOY_UUID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+          [[ "$ARTIFACT_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$OBJECT_KEY" = "deploy-artifacts/${GITHUB_REPOSITORY}/${DEPLOY_UUID}.tar.zst"
+          echo "Verified outputs for $DEPLOY_UUID"
+          ssh -i "$RUNNER_TEMP/e2e_key" -p 2222 \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR \
+            deployer@127.0.0.1 \
+            "set -e; test -d '$DEPLOY_DIR'; test -f '$DEPLOY_DIR/file.marker'; test -f '$DEPLOY_DIR/index.html'; test -f '$DEPLOY_DIR/.hidden'; test -f '$DEPLOY_DIR/assets/app.js'; grep -qx file-mode-ok '$DEPLOY_DIR/file.marker'; test ! -e '$DEPLOY_DIR/../$DEPLOY_UUID.tar.zst'"
+
+      - name: Deploy with inline command
+        id: deploy_inline
+        uses: ./
+        with:
+          artifacts-dir: ./deploy-artifacts
+          s3-endpoint: http://127.0.0.1:9090
+          s3-bucket: deploy-e2e
+          s3-access-key-id: e2e-access-key-id
+          s3-secret-access-key: e2e-secret-access-key-0123456789
+          s3-region: us-east-1
+          s3-provider: Other
+          s3-force-path-style: "true"
+          ssh-host: 127.0.0.1
+          ssh-port: "2222"
+          ssh-user: deployer
+          ssh-private-key: ${{ steps.ssh_key.outputs.private_key }}
+          deploy-command: |
+            set -euo pipefail
+            echo "inline deploy: $DEPLOY_DIR"
+            test -f "$DEPLOY_DIR/index.html"
+            printf 'inline-mode-ok\n' > "$DEPLOY_DIR/inline.marker"
+
+      - name: Verify inline deploy
+        env:
+          DEPLOY_DIR: ${{ steps.deploy_inline.outputs.deploy-dir }}
+          DEPLOY_UUID: ${{ steps.deploy_inline.outputs.uuid }}
+          FIRST_DEPLOY_DIR: ${{ steps.deploy_repo.outputs.deploy-dir }}
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_DIR"
+          test -n "$DEPLOY_UUID"
+          test "$DEPLOY_DIR" != "$FIRST_DEPLOY_DIR"
+          ssh -i "$RUNNER_TEMP/e2e_key" -p 2222 \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            -o LogLevel=ERROR \
+            deployer@127.0.0.1 \
+            "set -e; test -f '$DEPLOY_DIR/inline.marker'; grep -qx inline-mode-ok '$DEPLOY_DIR/inline.marker'; test ! -e '$DEPLOY_DIR/../$DEPLOY_UUID.tar.zst'"
+
+      - name: Show container logs on failure
+        if: failure()
+        run: |
+          docker logs s3mock || true
+          docker logs sshd || true
+
+      - name: Stop containers
+        if: always()
+        run: |
+          docker rm -f sshd s3mock || true

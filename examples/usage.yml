@@ -1,0 +1,61 @@
+# Example caller workflow for the deploy action.
+# Copy into .github/workflows/ in the application repository and adjust values.
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Build output must end up in ./deploy-artifacts (contents only).
+      - name: Build
+        run: |
+          ./build.sh
+          mkdir -p deploy-artifacts
+          cp -r dist/* deploy-artifacts/
+
+      - name: Deploy
+        uses: your-org/deploy@v1
+        with:
+          artifacts-dir: ./deploy-artifacts
+          compression-level: "3"
+
+          # Aliyun OSS example. provider=Alibaba makes rclone use virtual-host
+          # style automatically; pass s3-force-path-style: "true" for MinIO.
+          s3-endpoint: oss-cn-hangzhou.aliyuncs.com
+          s3-bucket: my-deploy-bucket
+          s3-access-key-id: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          s3-secret-access-key: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+          s3-provider: Alibaba
+          s3-region: oss-cn-hangzhou
+
+          # Optional rclone S3 options, one "key = value" per line.
+          # rclone-extra-config: |
+          #   no_check_bucket = true
+
+          ssh-host: ${{ secrets.DEPLOY_HOST }}
+          ssh-port: "22"
+          ssh-user: deployer
+          ssh-private-key: ${{ secrets.DEPLOY_SSH_KEY }}
+          # ssh-key-passphrase: ${{ secrets.DEPLOY_SSH_KEY_PASSPHRASE }}
+          ssh-known-hosts: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          remote-deploy-root: "~/deploy-artifacts"
+          keep-remote-archive: "false"
+
+          # Exactly one of deploy-script / deploy-command.
+          deploy-script: scripts/deploy.sh
+
+          # Inline alternative:
+          # deploy-command: |
+          #   set -euo pipefail
+          #   rsync -a --delete "$DEPLOY_DIR/" /srv/app/
+          #   sudo systemctl restart my-app
